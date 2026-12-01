@@ -33,6 +33,8 @@ If an existing Unraid Compose Manager project uses `alessiorl/koito-discovery:la
 
 ## Configure your discovery playlists
 
+For a Spotify-free destination, see the [ListenBrainz and SoulSync setup](config/README.md#publish-to-listenbrainz-for-soulsync).
+
 In `config/discovery_playlists.json`, map each destination Spotify playlist ID or link to its settings.
 
 ```json

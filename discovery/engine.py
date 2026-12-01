@@ -209,6 +209,15 @@ def from_radio(radio, spotify, suggestions, history, blacklist, audit):
             if reason:
                 audit["excluded"].append({"recording_mbid": mbid, "name": name, "reason": reason})
                 continue
+            credits = [{**entry, "musicbrainz_id": entry.get("artist_mbid")} for entry in artists]
+            if spotify is None:
+                if not MBID.fullmatch(mbid):
+                    continue
+                track = {"id": mbid.lower(), "name": name, "artists": credits or [{"name": artist}],
+                         "uri": f"https://musicbrainz.org/recording/{mbid.lower()}",
+                         "recording_mbid": mbid.lower(), "album": {"release_date": release.get("date") or ""}}
+                yield track, (), genres, item.get("total_listen_count")
+                continue
             track = spotify.match_track(name, names[0] if names else artist, recording.get("length") or 0,
                                         release.get("name") or "",
                                         tuple(isrc.upper() for isrc in recording.get("isrcs") or []))
@@ -216,7 +225,6 @@ def from_radio(radio, spotify, suggestions, history, blacklist, audit):
                 audit["excluded"].append({"recording_mbid": mbid, "name": name,
                                           "reason": "no reliable playable Spotify match"})
                 continue
-            credits = [{**entry, "musicbrainz_id": entry.get("artist_mbid")} for entry in artists]
             yield track, credits, genres, item.get("total_listen_count")
 
 
@@ -247,7 +255,7 @@ class Selector:
         self.pool = []
 
     def exclusion(self, track, credits, genres, ids, songs):
-        if not available(track, self.spotify.config.market):
+        if self.spotify is not None and not available(track, self.spotify.config.market):
             return "unavailable or non-music item"
         if ids & self.recent_ids or songs & self.recent_songs:
             return "playlist or candidate repeat"
@@ -263,7 +271,7 @@ class Selector:
             genres = set(genres)
             for artist in track.get("artists") or []:
                 artist_id = artist.get("id")
-                if not artist_id:
+                if self.spotify is None or not artist_id:
                     continue
                 if artist_id not in self.artist_genres:
                     result = self.spotify.call(f"/artists/{artist_id}")
@@ -275,7 +283,7 @@ class Selector:
 
     def add(self, track, extra_credits=(), genres=(), radio_listens=None):
         credits = [*(track.get("artists") or []), *extra_credits]
-        ids = spotify_identity(track)
+        ids = spotify_identity(track) if self.spotify is not None else {track["recording_mbid"]}
         songs = song_keys(track.get("name") or "", [a["name"] for a in credits])
         reason = self.exclusion(track, credits, genres, ids, songs)
         if not songs:
@@ -297,6 +305,7 @@ class Selector:
             deep_cut = popularity < 35
         score = 2 * artist_new + 1 + recent - high_pop + self.rng.random() / 4
         self.pool.append({
+            **({"recording_mbid": track["recording_mbid"]} if self.spotify is None else {}),
             "uri": track["uri"], "name": track["name"], "artists": [a["name"] for a in track["artists"]],
             "ids": sorted(ids), "songs": sorted(songs), "artist_new": artist_new,
             "recent": recent, "deep_cut": deep_cut, "score": round(score, 4),
@@ -355,8 +364,8 @@ def discover(config, source, koito, spotify, radio, history, selector, now, audi
             song = track["name"] if source in SPOTIFY_SEED_SOURCES else track["title"]
             selector.recent_songs.update(song_keys(song, [a["name"] for a in track["artists"]]))
 
-    provider = config.provider
-    unavailable = spotify.state.cache_get(f"spotify-recommendations-unavailable:{config.client_id}")
+    provider = config.provider if spotify is not None else "listenbrainz"
+    unavailable = radio.state.cache_get(f"spotify-recommendations-unavailable:{config.client_id}") if provider == "auto" else False
     playlist_id = audit["playlist_id"]
     if provider == "spotify" or (provider == "auto" and not unavailable):
         audit["seeds"] = resolve_seeds(koito, spotify, seed_artists, seed_tracks, source)
@@ -393,8 +402,9 @@ def discover(config, source, koito, spotify, radio, history, selector, now, audi
             source_artist_mbid=navidrome.artist_mbid if navidrome else None,
         ))
         candidates = suggestions[:220]
-        logging.info("Matching up to %d ListenBrainz recordings on Spotify for playlist %s (%d artist seeds)",
-                     len(candidates), playlist_id, len(audit["radio_seeds"]))
+        logging.info("Evaluating up to %d ListenBrainz recordings for playlist %s (%d artist seeds, %s)",
+                     len(candidates), playlist_id, len(audit["radio_seeds"]),
+                     "Spotify matching" if spotify is not None else "MusicBrainz recording IDs")
         for candidate in from_radio(radio, spotify, candidates, history, selector.blacklist, audit):
             selector.add(*candidate)
             if len(selector.pool) >= 100:

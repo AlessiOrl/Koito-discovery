@@ -504,6 +504,38 @@ class ListenBrainz:
         self.state = state
         self.mb_next = 0
 
+    def playlist_tracks(self, playlist_id, token):
+        payload = request("ListenBrainz", f"{self.API}/playlist/{playlist_id}",
+                          headers={"Authorization": f"Token {token}"})
+        tracks = payload["playlist"]["track"]
+        for track in tracks:
+            identifier = track["identifier"]
+            if isinstance(identifier, list) and len(identifier) == 1:
+                identifier = identifier[0]
+            mbid = identifier.rsplit("/", 1)[-1] if isinstance(identifier, str) else ""
+            if not MBID.fullmatch(mbid):
+                raise ValueError(f"ListenBrainz playlist {playlist_id} returned an invalid recording ID.")
+            yield mbid.lower(), track
+
+    def replace_playlist_tracks(self, playlist_id, token, selected):
+        url = f"{self.API}/playlist/{playlist_id}"
+        headers = {"Authorization": f"Token {token}"}
+        expected = [track["recording_mbid"] for track in selected]
+        actual = [mbid for mbid, _ in self.playlist_tracks(playlist_id, token)]
+        # Add first so a failed insert leaves the old playlist playable. After a
+        # lost response, the next attempt recognizes the already inserted prefix.
+        if actual[:len(expected)] != expected:
+            request("ListenBrainz", f"{url}/item/add/0", method="POST", headers=headers, retry=False,
+                    body={"playlist": {"track": [{"identifier": track["uri"]} for track in selected]}})
+            actual = [mbid for mbid, _ in self.playlist_tracks(playlist_id, token)]
+        if actual[:len(expected)] != expected:
+            raise RuntimeError(f"Could not verify the new recordings in ListenBrainz playlist {playlist_id}.")
+        if len(actual) > len(expected):
+            request("ListenBrainz", f"{url}/item/delete", method="POST", headers=headers, retry=False,
+                    body={"index": len(expected), "count": len(actual) - len(expected)})
+            if [mbid for mbid, _ in self.playlist_tracks(playlist_id, token)] != expected:
+                raise RuntimeError(f"Could not verify ListenBrainz playlist {playlist_id} after removing old tracks.")
+
     def artist_mbid(self, artist):
         if artist.get("musicbrainz_id"):
             return artist["musicbrainz_id"]

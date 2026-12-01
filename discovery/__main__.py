@@ -22,10 +22,11 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 
 from .engine import (
-    MAX_SEED_TRACKS, MINIMUM_LISTENS, PLAYLIST_SEED_SOURCES, RECENT_SEED_SOURCES, SEED_SOURCES, TARGET, Selector, discover,
+    MAX_SEED_TRACKS, MINIMUM_LISTENS, PLAYLIST_SEED_SOURCES, RECENT_SEED_SOURCES,
+    SEED_SOURCES, SPOTIFY_SEED_SOURCES, TARGET, Selector, discover,
 )
 from .services import (
-    Koito, ListenBrainz, ServiceError, SPOTIFY_ID, Spotify, normal, request, song_keys, spotify_identity,
+    MBID, Koito, ListenBrainz, ServiceError, SPOTIFY_ID, Spotify, normal, request, song_keys, spotify_identity,
 )
 
 
@@ -72,6 +73,10 @@ class Playlist:
     rerun_on_startup: bool = False
 
     @property
+    def listenbrainz_id(self):
+        return self.id.removeprefix("listenbrainz:") if self.id.startswith("listenbrainz:") else None
+
+    @property
     def requires_recent_listens(self):
         return self.seed_lookback is None and self.seed_source in RECENT_SEED_SOURCES
 
@@ -81,6 +86,13 @@ def spotify_playlist_id(value):
     if value.startswith("https://open.spotify.com/playlist/"):
         return urlsplit(value).path.split("/")[2]
     return value
+
+
+def destination_id(value):
+    value = value.strip()
+    if value.startswith("https://listenbrainz.org/playlist/"):
+        value = "listenbrainz:" + urlsplit(value).path.split("/")[2]
+    return value.lower() if value.startswith("listenbrainz:") else spotify_playlist_id(value)
 
 
 def parse_seed_setting(value, setting, choices, hint):
@@ -149,11 +161,13 @@ def load_playlists(required, directory=CONFIG_DIR):
 
     playlists = {}
     for key, value in mapping.items():
-        playlist_id = spotify_playlist_id(key)
-        if not SPOTIFY_ID.fullmatch(playlist_id):
-            raise ValueError("Each discovery_playlists.json key must be a Spotify playlist ID or URL.")
+        playlist_id = destination_id(key)
+        if not (SPOTIFY_ID.fullmatch(playlist_id)
+                or (playlist_id.startswith("listenbrainz:") and MBID.fullmatch(playlist_id.removeprefix("listenbrainz:")))):
+            raise ValueError("Use a Spotify playlist ID or URL, or listenbrainz:PLAYLIST_MBID "
+                             "as a key in discovery_playlists.json.")
         if playlist_id in playlists:
-            raise ValueError("Each discovery playlist must have a different Spotify playlist ID.")
+            raise ValueError("Each discovery playlist must have a different destination ID.")
         repeat_days = DEFAULT_REPEAT_EXCLUSION_DAYS
         rerun_on_startup = False
         seed_name = None
@@ -189,6 +203,8 @@ def load_playlists(required, directory=CONFIG_DIR):
             source, lookback, seed_id, limit = seeds[seed_name]
             logging.info("Destination %s uses seed playlist %r (%s, ID %s, up to %d tracks)",
                          playlist_id, seed_name, source, seed_id, limit)
+        if playlist_id.startswith("listenbrainz:") and source in SPOTIFY_SEED_SOURCES:
+            raise ValueError(f"{playlist_id} uses Spotify seeds. Choose Koito history or a Navidrome seed playlist.")
         playlists[playlist_id] = Playlist(playlist_id, source, lookback, repeat_days, seed_id, limit, rerun_on_startup)
     return tuple(playlists.values())
 
@@ -210,6 +226,7 @@ class Config:
     navidrome_username: str = ""
     navidrome_password: str = ""
     spotify_request_interval: float = 1.0
+    listenbrainz_token: str = ""
 
     @classmethod
     def load(cls, command):
@@ -227,7 +244,7 @@ class Config:
                 parsed.username or parsed.password or parsed.query or parsed.fragment
             ):
                 raise ValueError("Set KOITO_URL to your Koito server URL.")
-        if command in {"authorize", "run", "preview", "schedule"} and (not client_id or not secret):
+        if command == "authorize" and (not client_id or not secret):
             raise ValueError("Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET.")
         needs_playlists = command in {"run", "preview", "schedule"}
         playlists = load_playlists(needs_playlists) if needs_playlists or command == "authorize" else ()
@@ -245,7 +262,7 @@ class Config:
             raise ValueError("SPOTIFY_REQUEST_INTERVAL_SECONDS must be a finite non-negative number.") from None
         return cls(url, env("KOITO_API_KEY"), client_id, secret, playlists, redirect, market,
                    provider, env("MUSICBRAINZ_CONTACT"), slack, env("NAVIDROME_URL"), env("NAVIDROME_API_KEY"),
-                   env("NAVIDROME_USERNAME"), os.environ.get("NAVIDROME_PASSWORD", ""), interval)
+                   env("NAVIDROME_USERNAME"), os.environ.get("NAVIDROME_PASSWORD", ""), interval, env("LISTENBRAINZ_TOKEN"))
 
 
 class State:
@@ -405,13 +422,20 @@ def authorize(config, spotify):
     print("Spotify authorization saved.")
 
 
-def excluded_playlist_tracks(spotify, state, day, repeat_days):
+def excluded_playlist_tracks(playlist, spotify, radio, token, state, day):
     ids, songs = set(), set()
-    for track in spotify.playlist_tracks():
-        ids.update(spotify_identity(track))
-        songs.update(song_keys(track["name"], [a["name"] for a in track.get("artists") or []]))
+    if spotify is not None:
+        for track in spotify.playlist_tracks():
+            ids.update(spotify_identity(track))
+            songs.update(song_keys(track["name"], [a["name"] for a in track.get("artists") or []]))
+    else:
+        for mbid, track in radio.playlist_tracks(playlist.listenbrainz_id, token):
+            ids.add(mbid)
+            if track.get("title") and track.get("creator"):
+                songs.update(song_keys(track["title"], [track["creator"]]))
+    repeat_days = playlist.repeat_exclusion_days
     if repeat_days:
-        for track in state.earlier_playlists(spotify.playlist_id, days_before(day, repeat_days)):
+        for track in state.earlier_playlists(playlist.id, days_before(day, repeat_days)):
             ids.update(track["ids"])
             songs.update(tuple(song) for song in track["songs"])
     return ids, songs
@@ -452,19 +476,37 @@ def run(config, playlist, state, now, mode, koito, get_history, preview_id=None)
     if playlist.seed_playlist_id:
         audit["seed_playlist_id"] = playlist.seed_playlist_id
     pending_key = f"pending:{playlist.id}"
-    spotify = Spotify(config, state, playlist.id, track_automatic_requests=mode == "schedule")
+    radio = ListenBrainz(config.mb_contact, state)
+    spotify = None if playlist.listenbrainz_id else Spotify(
+        config, state, playlist.id, track_automatic_requests=mode == "schedule",
+    )
+
+    def publish_destination(audit):
+        if spotify is not None:
+            publish(spotify, state, pending_key, audit)
+            return
+        radio.replace_playlist_tracks(playlist.listenbrainz_id, config.listenbrainz_token, audit["selected"])
+        audit["status"] = "published"
+        audit["playlist_url"] = f"https://listenbrainz.org/playlist/{playlist.listenbrainz_id}"
+        state.finalize(audit, pending_key)
+        logging.info("Published %d tracks to %s", len(audit["selected"]), audit["playlist_url"])
+
     try:
+        if spotify is None and not config.listenbrainz_token:
+            raise ValueError("Set LISTENBRAINZ_TOKEN for a ListenBrainz destination.")
+        if spotify is not None and (not config.client_id or not config.client_secret):
+            raise ValueError("Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET for a Spotify destination.")
         pending = state.get(pending_key) if mode != "preview" else None
         if pending:
             if preview_id and preview_id != pending.get("preview_id"):
                 raise RuntimeError("A playlist publication is pending. Run without --preview-id to finish it.")
             logging.info("Resuming publication to playlist %s for %s", playlist.id, pending["date"])
-            publish(spotify, state, pending_key, pending)
+            publish_destination(pending)
             if preview_id or pending["date"] == day.isoformat():
                 return pending
         if preview_id:
             preview = state.preview(preview_id, playlist.id, day)
-            ids, songs = excluded_playlist_tracks(spotify, state, day, playlist.repeat_exclusion_days)
+            ids, songs = excluded_playlist_tracks(playlist, spotify, radio, config.listenbrainz_token, state, day)
             if any(ids.intersection(track["ids"]) or songs.intersection(map(tuple, track["songs"]))
                    for track in preview["selected"]):
                 raise ValueError("The preview contains tracks excluded by the current playlist or repeat window. "
@@ -474,7 +516,7 @@ def run(config, playlist, state, now, mode, koito, get_history, preview_id=None)
                      "repeat_exclusion_days": playlist.repeat_exclusion_days}
             logging.info("Publishing reviewed preview %s to playlist %s", preview_id, playlist.id)
             state.set(pending_key, audit)
-            publish(spotify, state, pending_key, audit)
+            publish_destination(audit)
             return audit
         history = get_history()
         audit["listen_count"] = history.listens
@@ -482,10 +524,9 @@ def run(config, playlist, state, now, mode, koito, get_history, preview_id=None)
         if playlist.requires_recent_listens and history.listens < MINIMUM_LISTENS:
             audit.update(status="skipped", reason=f"fewer than {MINIMUM_LISTENS} listens in 30 days")
         else:
-            ids, songs = excluded_playlist_tracks(spotify, state, day, playlist.repeat_exclusion_days)
+            ids, songs = excluded_playlist_tracks(playlist, spotify, radio, config.listenbrainz_token, state, day)
             blacklist = blacklist_from(Path(env("BLACKLIST_PATH", str(CONFIG_DIR / "blacklist.json"))))
             selector = Selector(spotify, history, blacklist, ids, songs, day, audit)
-            radio = ListenBrainz(config.mb_contact, state)
             seed_start = None
             if playlist.seed_lookback:
                 seed_start = playlist.seed_lookback.start_timestamp(now)
@@ -504,7 +545,7 @@ def run(config, playlist, state, now, mode, koito, get_history, preview_id=None)
                 audit.setdefault("reason", f"only {len(audit['selected'])} eligible tracks, need {TARGET}")
             else:
                 state.set(pending_key, audit)
-                publish(spotify, state, pending_key, audit)
+                publish_destination(audit)
                 return audit
         state.record(audit)
         if audit["status"] == "preview":
@@ -545,7 +586,8 @@ def run_playlists(config, playlists, state, now, mode, preview_id=None, cron_min
             if playlist.seed_lookback:
                 seed_setting += f" - {playlist.seed_lookback}"
             logging.info("Starting %s for playlist %s (seed source %s, provider %s, repeat exclusion %d days)",
-                         mode, playlist.id, seed_setting, config.provider, playlist.repeat_exclusion_days)
+                         mode, playlist.id, seed_setting, "listenbrainz" if playlist.listenbrainz_id else config.provider,
+                         playlist.repeat_exclusion_days)
             results.append(run(config, playlist, state, now, mode, koito, get_history, preview_id))
         except Exception as exc:
             logging.error("Playlist %s failed (%s)", playlist.id, exc)
@@ -606,7 +648,7 @@ def schedule(config, state, tz):
         try:
             now = datetime.now(tz)
             plan = state.get("automatic-playlist-schedule")
-            if plan is None or startup_pending or scheduler_due(plan, state, expression, now, spacing):
+            if plan is None or startup_pending or scheduler_due(plan, state, destinations, expression, now, spacing):
                 with state.exclusive():
                     now = datetime.now(tz)
                     plan = state.get("automatic-playlist-schedule")
@@ -620,8 +662,15 @@ def schedule(config, state, tz):
                         run_playlists(config, (playlist,), state, now, "schedule",
                                       cron_minute=int(now.timestamp()) // 60)
             if plan["queue"]:
-                ready = next_playlist_time(state, spacing)
-                report = (plan["queue"][0], ready)
+                spotify_ready = next_playlist_time(state, spacing)
+                playlist_id = plan["queue"][0]
+                ready = spotify_ready
+                if spotify_ready > time.time():
+                    for pid in plan["queue"]:
+                        if pid in destinations and destinations[pid].listenbrainz_id:
+                            playlist_id, ready = pid, 0
+                            break
+                report = (playlist_id, ready)
                 if report != last_report:
                     eligibility = "now" if ready <= time.time() else f"from {datetime.fromtimestamp(ready, tz).isoformat()}"
                     logging.info("Next queued playlist %s eligible %s (%d queued)",
@@ -645,9 +694,13 @@ def cron_slot_due(plan, expression, now):
             and croniter.match(expression, now.replace(tzinfo=None, second=0, microsecond=0)))
 
 
-def scheduler_due(plan, state, expression, now, spacing):
-    return (cron_slot_due(plan, expression, now)
-            or (plan["queue"] and now.timestamp() >= next_playlist_time(state, spacing)))
+def scheduler_due(plan, state, destinations, expression, now, spacing):
+    if cron_slot_due(plan, expression, now):
+        return True
+    if not plan["queue"]:
+        return False
+    return (now.timestamp() >= next_playlist_time(state, spacing)
+            or any(pid not in destinations or destinations[pid].listenbrainz_id for pid in plan["queue"]))
 
 
 def scheduled_playlist(plan, state, config, destinations, expression, now, spacing, startup):
@@ -666,8 +719,10 @@ def scheduled_playlist(plan, state, config, destinations, expression, now, spaci
         if playlist.id not in queue:
             queue.append(playlist.id)
     plan["queue"] = queue
-    if queue and now.timestamp() >= next_playlist_time(state, spacing):
-        return destinations[queue.pop(0)]
+    spotify_ready = now.timestamp() >= next_playlist_time(state, spacing)
+    for index, pid in enumerate(queue):
+        if destinations[pid].listenbrainz_id or spotify_ready:
+            return destinations[queue.pop(index)]
     return None
 
 
@@ -676,7 +731,7 @@ def main():
     parser.add_argument("command", choices=["authorize", "history", "preview", "run", "schedule", "audit"])
     parser.add_argument("--limit", type=int, default=1, help="Number of records to print with audit")
     parser.add_argument("--preview-id", help="Publish the exact tracks from a reviewed preview with run")
-    parser.add_argument("--playlist", help="Run or preview just this Spotify playlist ID or URL")
+    parser.add_argument("--playlist", help="Run or preview just this destination ID or playlist URL")
     args = parser.parse_args()
     if args.preview_id and args.command != "run":
         parser.error("--preview-id requires the run command")
@@ -705,7 +760,7 @@ def main():
                     else:
                         playlists = config.playlists
                         if args.playlist:
-                            target = spotify_playlist_id(args.playlist)
+                            target = destination_id(args.playlist)
                             playlists = tuple(p for p in playlists if target == p.id)
                             if not playlists:
                                 raise ValueError(f"Unknown discovery playlist {args.playlist!r}.")
